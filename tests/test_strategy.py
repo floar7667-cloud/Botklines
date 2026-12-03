@@ -128,6 +128,14 @@ def _bot_sin_red(tmp_path, monkeypatch):
     bot.min_hold_s = 0.0                       # las pruebas de la demora la ponen a mano
     for z in bot.zone_cfg.values():            # filtro de zonas apagado: sus pruebas lo encienden a mano
         z["filtro_ratio_activo"] = False
+    # Base neutra de las pruebas (los defaults de producción son otros): ratio_tp y funding en marcha,
+    # TP por RSI/VWAP apagado y los bots ratio_nv / ratio_dir pausados (sus pruebas los encienden).
+    bot.engines[st.ENGINE_RATIO_TP].paused = False
+    bot.engines[st.ENGINE_FUNDING].paused = False
+    bot.engines[st.ENGINE_RATIO_NV].paused = True
+    bot.engines[st.ENGINE_RATIO_DIR].paused = True
+    bot.ind_cfg["enabled"] = {n: False for n in st.RATIO_ENGINES}
+    bot.fast_prices = True
 
     def sin_red(*a, **k):
         raise RuntimeError("sin red en las pruebas")
@@ -144,7 +152,8 @@ def test_los_tres_bots_de_ratio_abren_con_la_misma_senal(tmp_path, monkeypatch):
     bot._price = lambda sym: 1.0
     ts = int(now * 1000)
     bot._on_ratio_points("AUSDT", [(ts - 300_000, 1.18), (ts, 0.86)])
-    abiertas = {n: list(bot.engines[n].positions.values()) for n in st.RATIO_ENGINES}
+    tres = (st.ENGINE_RATIO, st.ENGINE_RATIO_TP, st.ENGINE_RATIO_REV)   # ratio_nv / ratio_dir van pausados en la base
+    abiertas = {n: list(bot.engines[n].positions.values()) for n in tres}
     assert all(len(ps) == 1 and ps[0].direction == st.SHORT for ps in abiertas.values())
     # El bot "solo TP ratio" no lleva TP/SL de precio; los otros dos sí.
     assert abiertas[st.ENGINE_RATIO_TP][0].tp_price == 0 and abiertas[st.ENGINE_RATIO_TP][0].sl_price == 0
