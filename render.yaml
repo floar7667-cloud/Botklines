@@ -72,7 +72,7 @@ services:
       # ── Executor (las órdenes las abre el executor) ─────────────────────────
       # El link se puede cambiar en caliente desde la web; esto es el valor inicial.
       - key: EXECUTOR_URL
-        value: "https://executor-5lu0.onrender.com"
+        value: "https://executor-1-mjlp.onrender.com"
       - key: EXECUTOR_SECRET
         sync: false
       - key: ADMIN_TOKEN
