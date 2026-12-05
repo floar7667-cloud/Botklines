@@ -38,8 +38,8 @@ Bots de ratio de top traders (tres bots con la MISMA entrada y salidas distintas
   "ratio_dir"  → TP/SL propios por (NORMAL|INVERTIDA) × (LONG|SHORT de la posición abierta).
   "ratio_rev"  → TP/SL propios + TRADE DE VENGANZA: cuando una de sus operaciones cierra en
                  pérdida (por SL, TP por ratio, cierre manual…), abre otra en el mismo par con
-                 el notional cerrado × REVENGE_MULT para recuperarla. TP = REVENGE_RECOVER_PCT %
-                 de la pérdida y SL = REVENGE_SL_PCT % de (pérdida × mult), ambos en USD netos.
+                 el notional cerrado × REVENGE_MULT para recuperarla. TP y SL en USD netos:
+                 cada uno configurable como porcentaje de la pérdida (SL × mult) o USDT fijos.
                  La venganza no encadena otra venganza, y no se dispara con el objetivo global
                  ni con «Cerrar todas».
   • Vigila SOLO los perpetuos con variación 24 h ≥ +RATIO_WATCH_MIN_PCT (20 %). El 24 h se
@@ -97,7 +97,7 @@ from urllib.parse import urlencode, urlsplit
 from collections import deque
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
-from math import ceil
+from math import ceil, isfinite
 from typing import Deque, Dict, List, Optional, Tuple
 
 from flask import Flask, jsonify, make_response, request
@@ -213,6 +213,12 @@ REVENGE_ENABLED     = os.getenv("REVENGE_ENABLED", "true").lower() in ("1", "tru
 REVENGE_MULT        = float(os.getenv("REVENGE_MULT", "16"))          # notional = notional cerrado × N
 REVENGE_RECOVER_PCT = float(os.getenv("REVENGE_RECOVER_PCT", "100"))  # TP = este % de la pérdida (USD)
 REVENGE_SL_PCT      = float(os.getenv("REVENGE_SL_PCT", "150"))       # SL = este % de (pérdida × N) en USD
+# Modos independientes: pct conserva la fórmula original; usdt usa un importe fijo neto.
+REVENGE_TP_MODE     = os.getenv("REVENGE_TP_MODE", "pct").strip().lower()
+REVENGE_SL_MODE     = os.getenv("REVENGE_SL_MODE", "pct").strip().lower()
+REVENGE_TP_USDT     = float(os.getenv("REVENGE_TP_USDT", "6"))
+REVENGE_SL_USDT     = float(os.getenv("REVENGE_SL_USDT", "6"))
+REVENGE_USDT_MAX    = 100000.0
 REVENGE_DIR         = os.getenv("REVENGE_DIR", "opposite")            # opposite | same (respecto a la perdedora)
 REVENGE_SKIP_REASONS = ("OBJETIVO", "CERRAR_TODAS")                   # cierres que no disparan venganza
 # Filtro por zonas de ratio_entry (bots "ratio" y "ratio_rev", cada uno con su copia editable en la web):
@@ -515,6 +521,33 @@ def entry_direction(open_: float, close: float, threshold_pct: float,
     if d is None or not inverted:
         return d
     return SHORT if d == LONG else LONG
+
+
+def revenge_amounts(cfg: dict, loss: float) -> Tuple[float, float]:
+    """Objetivos netos en USDT: cada salida selecciona su propia unidad."""
+    tp = cfg["rev_tp_usdt"] if cfg["rev_tp_mode"] == "usdt" else loss * cfg["rev_recover_pct"] / 100.0
+    sl = cfg["rev_sl_usdt"] if cfg["rev_sl_mode"] == "usdt" else loss * cfg["rev_mult"] * cfg["rev_sl_pct"] / 100.0
+    return tp, sl
+
+
+def revenge_exit_prices(side: str, entry: float, qty: float, tp: float, sl: float,
+                        fee_pct: float) -> Tuple[float, float]:
+    """Resuelve PnL neto = +TP o -SL con comisión sobre entrada Y salida."""
+    f = fee_pct / 100.0
+    if (side not in (LONG, SHORT) or not all(isfinite(x) for x in (entry, qty, tp, sl, f))
+            or min(entry, qty, tp, sl) <= 0 or not 0 <= f < 1):
+        raise ValueError("datos de venganza inválidos")
+    if side == LONG:
+        tp_px = (entry * (1 + f) + tp / qty) / (1 - f)
+        sl_px = (entry * (1 + f) - sl / qty) / (1 - f)
+        valid = 0 < sl_px < entry < tp_px
+    else:
+        tp_px = (entry * (1 - f) - tp / qty) / (1 + f)
+        sl_px = (entry * (1 - f) + sl / qty) / (1 + f)
+        valid = 0 < tp_px < entry < sl_px
+    if not valid or not all(isfinite(x) for x in (tp_px, sl_px)):
+        raise ValueError("TP/SL de venganza inalcanzable con este notional y comisiones")
+    return tp_px, sl_px
 
 
 def favorable_move_pct(price: float, entry: float, direction: str) -> float:
@@ -1121,6 +1154,8 @@ class Position:
     rev_stop_qty:  float = 0.0
     rev_stop_tp:   float = 0.0      # TP y SL de la venganza (precio)
     rev_stop_sl:   float = 0.0
+    rev_stop_tp_usd: float = 0.0    # objetivos de la orden preprogramada, persistidos
+    rev_stop_sl_usd: float = 0.0
     signal_price:  float = 0.0      # precio de la señal (entry_price es el precio en vivo)
     entry_src:     str = ""         # de dónde salió entry_price: precio en vivo | señal | executor
     tp_rejects:    int = 0          # cierres por TP cancelados porque el PnL neto salía negativo
@@ -1473,13 +1508,25 @@ class KlineBot:
             self.ratio_cfg["drop_min_pct"], self.ratio_cfg["drop_max_pct"] = RATIO_DROP_MIN_PCT, RATIO_DROP_MAX_PCT
         # Bot ratio + venganza: su salida (TP/SL/ratio) y la venganza; la entrada es la común (ratio_cfg).
         rv = settings.get("ratio_rev") if isinstance(settings.get("ratio_rev"), dict) else {}
+        def _rev_mode(v, default):
+            return v if v in ("pct", "usdt") else (default if default in ("pct", "usdt") else "pct")
+
+        def _rev_amount(v, default, maximum):
+            d = default if isfinite(default) and 0 < default <= maximum else min(6.0, maximum)
+            val = _pos(v, d)
+            return val if isfinite(val) and 0 < val <= maximum else d
+
         self.rev_cfg = {"tp_pct":          _nonneg(rv.get("tp_pct"), RATIO_TP_PCT),
                         "sl_pct":          _nonneg(rv.get("sl_pct"), RATIO_SL_PCT),
                         "ratio_exit":      bool(rv.get("ratio_exit", RATIO_EXIT_BY_RATIO)),
                         "revenge":         bool(rv.get("revenge", REVENGE_ENABLED)),
                         "rev_mult":        _pos(rv.get("rev_mult"), REVENGE_MULT),
-                        "rev_recover_pct": _pos(rv.get("rev_recover_pct"), REVENGE_RECOVER_PCT),
-                        "rev_sl_pct":      _pos(rv.get("rev_sl_pct"), REVENGE_SL_PCT),
+                        "rev_recover_pct": _rev_amount(rv.get("rev_recover_pct"), REVENGE_RECOVER_PCT, 100000),
+                        "rev_sl_pct":      _rev_amount(rv.get("rev_sl_pct"), REVENGE_SL_PCT, 1000),
+                        "rev_tp_mode":     _rev_mode(rv.get("rev_tp_mode"), REVENGE_TP_MODE),
+                        "rev_sl_mode":     _rev_mode(rv.get("rev_sl_mode"), REVENGE_SL_MODE),
+                        "rev_tp_usdt":     _rev_amount(rv.get("rev_tp_usdt"), REVENGE_TP_USDT, REVENGE_USDT_MAX),
+                        "rev_sl_usdt":     _rev_amount(rv.get("rev_sl_usdt"), REVENGE_SL_USDT, REVENGE_USDT_MAX),
                         "rev_dir":         rv.get("rev_dir") if rv.get("rev_dir") in ("opposite", "same") else
                                            (REVENGE_DIR if REVENGE_DIR in ("opposite", "same") else "opposite")}
         self.revenge_count = 0
@@ -2968,19 +3015,27 @@ class KlineBot:
 
     def _rev_desc(self, c: Optional[dict] = None) -> str:
         c = c or self.rev_cfg
+        tp = f"{c['rev_tp_usdt']:g} USDT fijos" if c["rev_tp_mode"] == "usdt" else f"{c['rev_recover_pct']:g}% de la pérdida"
+        sl = f"{c['rev_sl_usdt']:g} USDT fijos" if c["rev_sl_mode"] == "usdt" else f"{c['rev_sl_pct']:g}% de (pérdida × {c['rev_mult']:g})"
         return (f"TP +{c['tp_pct']:g}% · SL -{c['sl_pct']:g}% por precio{' · TP por ratio' if c['ratio_exit'] else ''} | "
                 f"venganza {'ON' if c['revenge'] else 'OFF'}: ×{c['rev_mult']:g} notional, "
-                f"{'contraria' if c['rev_dir'] == 'opposite' else 'misma dirección'}, TP {c['rev_recover_pct']:g}% "
-                f"de la pérdida, SL {c['rev_sl_pct']:g}% de (pérdida × {c['rev_mult']:g})")
+                f"{'contraria' if c['rev_dir'] == 'opposite' else 'misma dirección'}, TP {tp}, SL {sl}")
 
     def set_rev_config(self, **kw) -> dict:
         """Ajusta en caliente el bot ratio + venganza: TP/SL de precio (también a sus abiertas),
         salida por ratio y la venganza (activa, multiplicador, % a recuperar, SL, dirección)."""
         old = self.rev_cfg
         new = dict(old)
-        for key in ("tp_pct", "sl_pct", "rev_mult", "rev_recover_pct", "rev_sl_pct"):
+        for key in ("tp_pct", "sl_pct", "rev_mult", "rev_recover_pct", "rev_sl_pct", "rev_tp_usdt", "rev_sl_usdt"):
             if kw.get(key) is not None:
                 new[key] = abs(float(kw[key]))
+                if not isfinite(new[key]):
+                    raise ValueError(f"{key} debe ser un número finito")
+        for key in ("rev_tp_mode", "rev_sl_mode"):
+            if kw.get(key) is not None:
+                if kw[key] not in ("pct", "usdt"):
+                    raise ValueError(f"{key} debe ser pct o usdt")
+                new[key] = kw[key]
         for key in ("ratio_exit", "revenge"):
             if kw.get(key) is not None:
                 new[key] = bool(kw[key])
@@ -2992,8 +3047,13 @@ class KlineBot:
             raise ValueError("el stop loss debe ser menor que 100 %")
         if not 0 < new["rev_mult"] <= 100:
             raise ValueError("el multiplicador de la venganza debe estar entre 0 y 100")
-        if not 0 < new["rev_recover_pct"] <= 1000 or not 0 < new["rev_sl_pct"] <= 1000:
-            raise ValueError("los % de la venganza deben estar entre 0 y 1000")
+        if not 0 < new["rev_recover_pct"] <= 100000:
+            raise ValueError("La recuperación debe estar entre 0 y 100000 %")
+        if not 0 < new["rev_sl_pct"] <= 1000:
+            raise ValueError("El SL de venganza debe estar entre 0 y 1000 %")
+        for key in ("rev_tp_usdt", "rev_sl_usdt"):
+            if not 0 < new[key] <= REVENGE_USDT_MAX:
+                raise ValueError(f"{key} debe ser mayor que 0 y como máximo {REVENGE_USDT_MAX:g} USDT")
         if new == old:
             return dict(old)
         self.rev_cfg = new
@@ -3011,8 +3071,8 @@ class KlineBot:
 
     def _open_revenge(self, eng: Engine, lost: Position, price: float, loss: float, reason: str) -> None:
         """Trade de venganza: tras cerrar `lost` con pérdida `loss` (USD, > 0) abre otra operación
-        con notional × N. TP = rev_recover_pct % de la pérdida; SL = rev_sl_pct % de (pérdida × N),
-        ambos en USD netos de fees. Si la venganza pierde no se encadena otra."""
+        con notional × N. TP/SL independientes en porcentaje o USDT fijos, netos de fees.
+        Si la venganza pierde no se encadena otra."""
         c = self.rev_cfg
         if not c["revenge"]:
             return
@@ -3046,16 +3106,10 @@ class KlineBot:
 
     def _revenge_levels(self, side: str, px: float, qty: float, loss: float) -> Tuple[float, float, float, float]:
         """(TP, SL, TP en USD, SL en USD) de una venganza de `qty` que entra a `px` tras perder `loss` USD:
-        TP = rev_recover_pct % de la pérdida y SL = rev_sl_pct % de (pérdida × N), netos de fees."""
-        c = self.rev_cfg
-        tp_usd = loss * c["rev_recover_pct"] / 100.0
-        sl_usd = loss * c["rev_mult"] * c["rev_sl_pct"] / 100.0
-        fees = 2 * qty * px * self.fee_pct / 100.0            # entrada + salida (aprox.)
-        tp_move = (tp_usd + fees) / qty
-        sl_move = max(sl_usd - fees, sl_usd * 0.1) / qty
-        if side == LONG:
-            return px + tp_move, max(px - sl_move, 0.0), tp_usd, sl_usd
-        return max(px - tp_move, 0.0), px + sl_move, tp_usd, sl_usd
+        Los objetivos pueden ser porcentuales o USDT fijos, netos de fees."""
+        tp_usd, sl_usd = revenge_amounts(self.rev_cfg, loss)
+        tp, sl = revenge_exit_prices(side, px, qty, tp_usd, sl_usd, self.fee_pct)
+        return tp, sl, tp_usd, sl_usd
 
     def _rev_stop_plan(self, pos: Position) -> Optional[dict]:
         """La venganza contraria que se deja puesta en Binance al abrir: una entrada STOP_MARKET en el SL de
@@ -3074,7 +3128,11 @@ class KlineBot:
                                      f.get("minQty", 0.0), f.get("minNotional", 5.0), MAX_NOTIONAL_OVER)
         if qty <= 0:
             return None
-        tp, sl, tp_usd, sl_usd = self._revenge_levels(side, trig, qty, loss)
+        try:
+            tp, sl, tp_usd, sl_usd = self._revenge_levels(side, trig, qty, loss)
+        except ValueError as exc:
+            self.log(f"[venganza] STOP no programado para #{pos.trade_id}: {exc}")
+            return None
         return {"side": side, "trigger": trig, "qty": qty, "tp": tp, "sl": sl, "tp_usd": tp_usd,
                 "sl_usd": sl_usd, "loss": loss}
 
@@ -3085,7 +3143,9 @@ class KlineBot:
             self._cancel_rev_stop(pos)
             return
         levels = (plan["trigger"], plan["qty"], plan["tp"], plan["sl"])
+        pos.rev_stop_tp_usd, pos.rev_stop_sl_usd = plan["tp_usd"], plan["sl_usd"]
         if pos.rev_stop_id and levels == (pos.rev_stop_px, pos.rev_stop_qty, pos.rev_stop_tp, pos.rev_stop_sl):
+            self.store.mark_dirty(True)
             return
         if not pos.rev_stop_id:
             pos.rev_stop_id = self._next_trade_id()
@@ -3117,21 +3177,25 @@ class KlineBot:
                             "direction": SHORT if pos.direction == LONG else LONG, "strategy": ENGINE_RATIO_REV})
         pos.rev_stop_id = 0
         pos.rev_stop_px = pos.rev_stop_qty = pos.rev_stop_tp = pos.rev_stop_sl = 0.0
+        pos.rev_stop_tp_usd = pos.rev_stop_sl_usd = 0.0
         self.store.mark_dirty(True)
 
     def _adopt_rev_stop(self, eng: Engine, lost: Position, price: float, loss: float, reason: str) -> None:
         """`lost` cerró en su SL: la venganza contraria ya entró en Binance con su TP y SL (la puso el executor
         al dispararse). Aquí solo se registra en papel, sin mandar otra apertura."""
         side = SHORT if lost.direction == LONG else LONG
-        c = self.rev_cfg
         now = time.time()
         qty = lost.rev_stop_qty
+        # No reinterpretar una orden existente con la configuración que acaba de cambiar.
+        # Compatibilidad con snapshots anteriores que solo guardaban los precios.
+        tp_usd = lost.rev_stop_tp_usd or max(0.0, net_pnl_usd(lost.rev_stop_tp, lost.rev_stop_px, qty, side, self.fee_pct))
+        sl_usd = lost.rev_stop_sl_usd or max(0.0, -net_pnl_usd(lost.rev_stop_sl, lost.rev_stop_px, qty, side, self.fee_pct))
         pos = Position(
             trade_id=lost.rev_stop_id, symbol=lost.symbol, direction=side, entry_price=price, qty=qty,
             notional=qty * price, tp_price=lost.rev_stop_tp, sl_price=lost.rev_stop_sl, signal_pct=-loss,
             candle_open=lost.entry_price, candle_close=price, candle_time=int(now * 1000), last_price=price,
             strategy=eng.name, inverted=False, sent=True, revenge=True, rev_parent=lost.trade_id,
-            rev_tp_usd=loss * c["rev_recover_pct"] / 100.0, rev_sl_usd=loss * c["rev_mult"] * c["rev_sl_pct"] / 100.0,
+            rev_tp_usd=tp_usd, rev_sl_usd=sl_usd,
             ex_tp=lost.rev_stop_tp, signal_price=lost.rev_stop_px, entry_src="stop en Binance",
         )
         with self.lock:
@@ -3155,7 +3219,11 @@ class KlineBot:
         sym = lost.symbol
         now = time.time()
         eff = qty * px
-        tp_px, sl_px, tp_usd, sl_usd = self._revenge_levels(side, px, qty, loss)
+        try:
+            tp_px, sl_px, tp_usd, sl_usd = self._revenge_levels(side, px, qty, loss)
+        except ValueError as exc:
+            self.log(f"[venganza] #{lost.trade_id}: {exc}")
+            return note(f"venganza saltada: {exc}")
         pos = Position(
             trade_id=self._next_trade_id(), symbol=sym, direction=side,
             entry_price=px, qty=qty, notional=eff, tp_price=tp_px, sl_price=sl_px,
@@ -5986,9 +6054,11 @@ def _dir_set(data: dict):
 
 def _rev_set(data: dict):
     """Bot ratio + venganza: {"engine": "ratio_rev", "tp_pct": 10, "sl_pct": 5, "ratio_exit": true,
-    "revenge": true, "rev_mult": 10, "rev_recover_pct": 65, "rev_sl_pct": 100, "rev_dir": "opposite"|"same"}."""
+    "revenge": true, "rev_mult": 10, "rev_recover_pct": 65, "rev_sl_pct": 100,
+    "rev_tp_mode": "pct"|"usdt", "rev_sl_mode": "pct"|"usdt", "rev_tp_usdt": 6,
+    "rev_sl_usdt": 6, "rev_dir": "opposite"|"same"}."""
     vals = {}
-    for key in ("tp_pct", "sl_pct", "rev_mult", "rev_recover_pct", "rev_sl_pct"):
+    for key in ("tp_pct", "sl_pct", "rev_mult", "rev_recover_pct", "rev_sl_pct", "rev_tp_usdt", "rev_sl_usdt"):
         if data.get(key) in (None, ""):
             continue
         try:
@@ -6000,6 +6070,9 @@ def _rev_set(data: dict):
             vals[key] = _flag(data[key])
     if data.get("rev_dir"):
         vals["rev_dir"] = str(data["rev_dir"])
+    for key in ("rev_tp_mode", "rev_sl_mode"):
+        if key in data:
+            vals[key] = str(data[key])
     if not vals:
         return jsonify({"ok": False, "error": "Nada que cambiar"}), 400
     try:
@@ -6422,6 +6495,8 @@ HTML = r"""<!doctype html>
   .rev-h { display:flex; align-items:center; justify-content:space-between; gap:10px; }
   .rev-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:13px; }
   .rev-row > span:first-child { color:var(--muted); min-width:170px; }
+  #revExitForm label[hidden] { display:none !important; }
+  #revExitForm select { width:auto; max-width:100%; }
   input.mini { flex:none; width:84px; padding:6px 8px; text-align:center; font-weight:700; }
   .switch { width:46px; height:26px; border-radius:99px; padding:0; position:relative; background:var(--line-strong); border:0; }
   .switch i { position:absolute; top:3px; left:3px; width:20px; height:20px; border-radius:50%; background:#fff; transition:left .15s; }
@@ -6654,11 +6729,17 @@ HTML = r"""<!doctype html>
             <div class="rev-row"><span>Notional de la venganza</span>
               <span class="seg" id="revMultSeg"></span>
               <input id="revMult" class="mini" type="number" step="0.5" min="0.5" max="100" title="Multiplicador personalizado"></div>
-            <div class="rev-row"><span>Recuperar de la pérdida</span>
-              <input id="revRecover" class="mini" type="number" step="1" min="1" max="1000"><span class="muted">%</span></div>
-            <div class="rev-row"><span>Stop loss de la venganza</span>
-              <span class="seg" id="revSlSeg"></span>
-              <input id="revSl" class="mini" type="number" step="1" min="1" max="1000"><span class="muted">%</span></div>
+            <form id="revExitForm" style="display:grid;gap:8px">
+              <div class="rev-row"><span>Take profit de la venganza</span>
+                <select id="revTpMode" aria-label="Unidad de TP"><option value="pct">Porcentaje (%)</option><option value="usdt">USDT fijos</option></select>
+                <label id="revTpPctBox"><input id="revRecover" class="mini" type="number" step="any" min="0.000001" max="100000" aria-label="TP en porcentaje"> %</label>
+                <label id="revTpUsdBox" hidden><input id="revTpUsdt" class="mini" type="number" step="any" min="0.000001" max="100000" value="6" aria-label="TP en USDT"> USDT</label></div>
+              <div class="rev-row"><span>Stop loss de la venganza</span>
+                <select id="revSlMode" aria-label="Unidad de SL"><option value="pct">Porcentaje (%)</option><option value="usdt">USDT fijos</option></select>
+                <label id="revSlPctBox"><input id="revSl" class="mini" type="number" step="any" min="0.000001" max="1000" aria-label="SL en porcentaje"> %</label>
+                <label id="revSlUsdBox" hidden><input id="revSlUsdt" class="mini" type="number" step="any" min="0.000001" max="100000" value="6" aria-label="SL en USDT"> USDT</label></div>
+              <div class="rev-row"><button type="submit" id="revSave" class="small">Guardar TP / SL de venganza</button><button type="button" id="revReset" class="small ghost">Descartar cambios</button><span class="muted" id="revDraftNote"></span></div>
+            </form>
             <div class="rev-row"><span>Dirección</span><span class="seg" id="revDirSeg"></span></div>
             <div class="note" id="revNote"></div>
             <div id="revMsg" class="muted msg"></div>
@@ -6955,6 +7036,7 @@ let cur = store.get('botkline_engine', 'ratio'); if (!ENGINES.includes(cur)) cur
 let opFilter = store.get('botkline_opfilter', 'all');
 let evEngine = store.get('botkline_evengine', 'close'); if (!['close', 'live'].includes(evEngine)) evEngine = 'close';
 let view = 'resumen', last = null;
+let revExitDirty = false, revExitSaving = false;
 q('exToken').value = store.get('botkline_token', '');
 
 // ── Tema: auto → claro → oscuro ──
@@ -7290,16 +7372,19 @@ function render(d) {
   sw.dataset.on = rv.revenge ? '1' : ''; sw.classList.toggle('on', !!rv.revenge);
   q('revState').className = 'st ' + (rv.revenge ? 'on' : 'off'); q('revState').textContent = rv.revenge ? 'ON' : 'OFF';
   q('revMultSeg').innerHTML = seg([1, 2, 3, 4, 10].map(m => [m, '×' + m]), rv.rev_mult, 'rev-mult');
-  q('revSlSeg').innerHTML = seg([50, 100, 120, 150].map(m => [m, m + '%']), rv.rev_sl_pct, 'rev-sl');
   q('revDirSeg').innerHTML = seg([['opposite', 'Contraria'], ['same', 'Misma']], rv.rev_dir, 'rev-dir');
   const revBox = q('revBox');
   if (!revBox.contains(document.activeElement)) {
-    q('revMult').value = rv.rev_mult; q('revRecover').value = rv.rev_recover_pct; q('revSl').value = rv.rev_sl_pct;
+    q('revMult').value = rv.rev_mult;
   }
+  if (!revExitDirty && !revExitSaving) renderRevExitInputs(rv);
   if (rv.rev_mult) {
-    const loss = c.notional * (rv.sl_pct > 0 ? rv.sl_pct : 5) / 100, tpU = loss * rv.rev_recover_pct / 100, slU = loss * rv.rev_mult * rv.rev_sl_pct / 100;
+    const loss = c.notional * (rv.sl_pct > 0 ? rv.sl_pct : 5) / 100;
+    const tpU = rv.rev_tp_mode === 'usdt' ? rv.rev_tp_usdt : loss * rv.rev_recover_pct / 100;
+    const slU = rv.rev_sl_mode === 'usdt' ? rv.rev_sl_usdt : loss * rv.rev_mult * rv.rev_sl_pct / 100;
     q('revNote').innerHTML = `Si una operación de este bot cierra en pérdida (SL, TP por ratio, cierre manual…), abre un trade de venganza en la dirección <b>${rv.rev_dir === 'opposite' ? 'contraria' : 'misma'}</b> con el notional cerrado <b>×${rv.rev_mult}</b>. `
-      + `TP = ${rv.rev_recover_pct}% de la pérdida; SL = ${rv.rev_sl_pct}% de (pérdida × ${rv.rev_mult}). Ejemplo: pérdida −${loss.toFixed(2)} → TP +${tpU.toFixed(2)} · SL −${slU.toFixed(2)} USD. `
+      + `Configuración guardada: TP = ${revTpText(rv)}; SL = ${revSlText(rv)}. Ejemplo estimado: pérdida −${loss.toFixed(2)} → TP +${tpU.toFixed(2)} · SL −${slU.toFixed(2)} USDT netos. `
+      + `Las venganzas ya abiertas mantienen sus salidas; los precios reales pueden variar por ejecución y comisiones. `
       + `Si la venganza pierde, no se encadena otra. No se dispara con el objetivo global ni con «Cerrar todas».`;
   }
   q('rtCurW').textContent = `(ahora ${rc.watch_min_pct}%)`;
@@ -7495,7 +7580,24 @@ async function xPost(engine, body, okMsg) {
   } catch (e) { q('rtMsg').innerHTML = `<span class="neg">${esc(e)}</span>`; }
   finally { refresh(); }
 }
-const revMsg = r => `Venganza ${r.revenge ? 'ON' : 'OFF'} · ×${r.rev_mult} · TP ${r.rev_recover_pct}% de la pérdida · SL ${r.rev_sl_pct}% · ${r.rev_dir === 'opposite' ? 'contraria' : 'misma dirección'}`;
+const revTpText = r => r.rev_tp_mode === 'usdt' ? `${r.rev_tp_usdt} USDT fijos` : `${r.rev_recover_pct}% de la pérdida`;
+const revSlText = r => r.rev_sl_mode === 'usdt' ? `${r.rev_sl_usdt} USDT fijos` : `${r.rev_sl_pct}% de (pérdida × ${r.rev_mult})`;
+const revMsg = r => `Venganza ${r.revenge ? 'ON' : 'OFF'} · ×${r.rev_mult} · TP ${revTpText(r)} · SL ${revSlText(r)} · ${r.rev_dir === 'opposite' ? 'contraria' : 'misma dirección'}`;
+function revExitVisibility() {
+  for (const [mode, pctBox, usdBox] of [['revTpMode', 'revTpPctBox', 'revTpUsdBox'], ['revSlMode', 'revSlPctBox', 'revSlUsdBox']]) {
+    const fixed = q(mode).value === 'usdt';
+    q(pctBox).hidden = fixed; q(usdBox).hidden = !fixed;
+    q(pctBox).querySelector('input').disabled = fixed;
+    q(usdBox).querySelector('input').disabled = !fixed;
+  }
+}
+function renderRevExitInputs(rv) {
+  if (!rv || rv.rev_mult == null) return;
+  q('revTpMode').value = rv.rev_tp_mode || 'pct'; q('revSlMode').value = rv.rev_sl_mode || 'pct';
+  q('revRecover').value = rv.rev_recover_pct; q('revSl').value = rv.rev_sl_pct;
+  q('revTpUsdt').value = rv.rev_tp_usdt ?? 6; q('revSlUsdt').value = rv.rev_sl_usdt ?? 6;
+  revExitVisibility();
+}
 async function closeAll(engine) {
   const n = engine ? last.engines[engine].positions.length : last.global.open_count;
   const who = engine ? `del ${last.engines[engine].label}` : 'de todos los bots';
@@ -7576,7 +7678,6 @@ document.addEventListener('click', async ev => {
   if (ds.eng && !ds.block) { cur = ds.eng; store.set('botkline_engine', cur); return refresh(); }
   if (ds.ev) { evEngine = ds.ev; store.set('botkline_evengine', evEngine); return refresh(); }
   if (ds.revMult) return revPost({rev_mult: +ds.revMult}, revMsg);
-  if (ds.revSl) return revPost({rev_sl_pct: +ds.revSl}, revMsg);
   if (ds.revDir) return revPost({rev_dir: ds.revDir}, revMsg);
   if (ds.zhigh) { const [zn, mode] = ds.zhigh.split(':'); return zonePost(zn, {zona_alta_modo: mode}, zoneMsg); }
   if (ds.pause) {
@@ -7653,9 +7754,39 @@ q('rvExitForm').addEventListener('submit', async ev => {
     q('rvTp').value = ''; q('rvSl').value = '';
   }
 });
-for (const [id, key] of [['revMult', 'rev_mult'], ['revRecover', 'rev_recover_pct'], ['revSl', 'rev_sl_pct']]) {
-  q(id).addEventListener('change', ev => { if (ev.target.value) revPost({[key]: ev.target.value}, revMsg).then(() => ev.target.blur()); });
+q('revMult').addEventListener('change', ev => { if (ev.target.value) revPost({rev_mult: ev.target.value}, revMsg).then(() => ev.target.blur()); });
+const revExitForm = q('revExitForm');
+function markRevExitDirty() {
+  revExitDirty = true; revExitVisibility(); q('revDraftNote').textContent = 'Cambios sin guardar';
 }
+revExitForm.addEventListener('input', markRevExitDirty);
+revExitForm.addEventListener('change', markRevExitDirty);
+q('revReset').addEventListener('click', () => {
+  if (revExitSaving) return;
+  revExitDirty = false; renderRevExitInputs(last?.ratio?.rev); q('revDraftNote').textContent = '';
+});
+revExitForm.addEventListener('submit', async ev => {
+  ev.preventDefault();
+  if (revExitSaving) return;
+  const tpMode = q('revTpMode').value, slMode = q('revSlMode').value;
+  const tpId = tpMode === 'usdt' ? 'revTpUsdt' : 'revRecover', slId = slMode === 'usdt' ? 'revSlUsdt' : 'revSl';
+  const body = {rev_tp_mode: tpMode, rev_sl_mode: slMode,
+    [tpMode === 'usdt' ? 'rev_tp_usdt' : 'rev_recover_pct']: q(tpId).value,
+    [slMode === 'usdt' ? 'rev_sl_usdt' : 'rev_sl_pct']: q(slId).value};
+  if (!body[tpMode === 'usdt' ? 'rev_tp_usdt' : 'rev_recover_pct'] || !body[slMode === 'usdt' ? 'rev_sl_usdt' : 'rev_sl_pct']) {
+    q('revDraftNote').textContent = 'Introduce ambos objetivos'; return;
+  }
+  revExitSaving = true;
+  for (const el of revExitForm.elements) el.disabled = true;
+  try {
+    if (await revPost(body, revMsg)) { revExitDirty = false; q('revDraftNote').textContent = ''; }
+  } finally {
+    revExitSaving = false;
+    for (const el of revExitForm.elements) el.disabled = false;
+    revExitVisibility(); refresh();
+  }
+});
+revExitVisibility();
 q('fdRescan').addEventListener('click', async () => {
   const btn = q('fdRescan'), msg = q('fdRescanMsg');
   btn.disabled = true; msg.textContent = 'Explorando todos los pares…';
